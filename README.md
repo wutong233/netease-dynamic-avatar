@@ -6,29 +6,19 @@
 
 > 给**自己的**网易云音乐账号设置**动态头像**（GIF / 动画 WebP）。一个可直接装进 DSH / Claude / 其他 harness 的 agent skill。
 
-> **本仓库是 [yuan-dev39/netease-dynamic-avatar](https://github.com/yuan-dev39/netease-dynamic-avatar) 的 fork**，
-> 补充了实战中发现的第二类问题：**动图上传成功、大图正常、但小圆形头像块状上下抽搐**。
-> 根因是 libwebp 默认输出的「部分更新帧」在服务端缩小尺寸时合成失败。
-> 完整分析见 [`references/partial-frames.md`](references/partial-frames.md)，
-> 转码脚本已默认改成「全关键帧 + 无 alpha」来根治。
+> **本仓库是 [yuan-dev39/netease-dynamic-avatar](https://github.com/yuan-dev39/netease-dynamic-avatar) 的 fork。**
+> 原项目解决的是「动图上传后变成静态图」；本仓库补的是**上传成功之后才暴露出来的**问题：
 
-**核心结论（问题一：动图变静态）**：`GIF → WebP → 改名 .jpg` 这套老办法之所以失效，不是因为网易云不支持 WebP，而是网页版「更换头像」上传完**必定**调一次 `/upload/img/op` 做服务端裁切，这个接口会把动图重编码成静态 JPEG，动画帧全部丢掉。
+| 问题 | 表现 |
+|---|---|
+| **小圆形头像块状上下抽搐** | 点开看大图完全正常，列表 / 消息 / 播放页的小头像却一条一条上下错位 |
+| 动作一格一格蹦 | 播放不连贯，像掉帧 |
+| 「上传成功」不可信 | 接口返回 `code:200`、帧数也对，头像实际仍然不能用 |
+| 播放节奏不可调 | 想调快慢就得重做，重做之后动作又变卡 |
+| 偶发流程中断 | 页面刚加载就执行时拿不到风控凭证，直接卡住 |
+| 上传节点单点 | 主节点不通即整体失败，没有回退 |
 
-**破解点**：跳过 `/upload/img/op`，把动画 WebP 原始字节直传 NOS，然后用**原始 docId** 调 `/api/user/avatar/upload/v1`。实测 27 帧全部保留。
-
-```
-走 op 裁切          → ff d8 ff e0 (JPEG)      静态 1 帧
-跳过 op + 原始docId → 52 49 46 46 (RIFF/WEBP) 27 帧动画
-```
-
-**核心结论（问题二：小头像抽搐）**：即使动图保住了，libwebp 默认会把每帧只存「变化区域」（部分更新帧，ANMF 矩形小于画布），靠 alpha 混合叠回保留画布。浏览器播放原图没问题，但网易云给 `?param=60y60` 做服务端缩小时合成不了这些矩形，结果是**块状上下抽搐**。
-
-```
-默认编码         → 39/120 帧是横带矩形，模拟笨缩放器 95/120 帧出错（偏差 33.7/255）
-kmin=kmax=1 + RGB → 0/120 帧部分更新，模拟出错 0/120（偏差 0.0）
-```
-
-修法：转码时 `kmin=1, kmax=1` 强制每帧完整关键帧，输出不透明 RGB。
+完整分析见 [`references/partial-frames.md`](references/partial-frames.md)。
 
 ---
 
