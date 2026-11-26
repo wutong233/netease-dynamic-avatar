@@ -2,11 +2,17 @@
 
 [![ClawHub](https://img.shields.io/badge/ClawHub-install-8a2be2)](https://clawhub.ai/yuan-dev39/skills/netease-dynamic-avatar)
 [![Release](https://img.shields.io/github/v/release/yuan-dev39/netease-dynamic-avatar?color=c20c0c)](https://github.com/yuan-dev39/netease-dynamic-avatar/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > 给**自己的**网易云音乐账号设置**动态头像**（GIF / 动画 WebP）。一个可直接装进 DSH / Claude / 其他 harness 的 agent skill。
 
-**核心结论**：`GIF → WebP → 改名 .jpg` 这套老办法之所以失效，不是因为网易云不支持 WebP，而是网页版「更换头像」上传完**必定**调一次 `/upload/img/op` 做服务端裁切，这个接口会把动图重编码成静态 JPEG，动画帧全部丢掉。
+> **本仓库是 [yuan-dev39/netease-dynamic-avatar](https://github.com/yuan-dev39/netease-dynamic-avatar) 的 fork**，
+> 补充了实战中发现的第二类问题：**动图上传成功、大图正常、但小圆形头像块状上下抽搐**。
+> 根因是 libwebp 默认输出的「部分更新帧」在服务端缩小尺寸时合成失败。
+> 完整分析见 [`references/partial-frames.md`](references/partial-frames.md)，
+> 转码脚本已默认改成「全关键帧 + 无 alpha」来根治。
+
+**核心结论（问题一：动图变静态）**：`GIF → WebP → 改名 .jpg` 这套老办法之所以失效，不是因为网易云不支持 WebP，而是网页版「更换头像」上传完**必定**调一次 `/upload/img/op` 做服务端裁切，这个接口会把动图重编码成静态 JPEG，动画帧全部丢掉。
 
 **破解点**：跳过 `/upload/img/op`，把动画 WebP 原始字节直传 NOS，然后用**原始 docId** 调 `/api/user/avatar/upload/v1`。实测 27 帧全部保留。
 
@@ -15,13 +21,20 @@
 跳过 op + 原始docId → 52 49 46 46 (RIFF/WEBP) 27 帧动画
 ```
 
+**核心结论（问题二：小头像抽搐）**：即使动图保住了，libwebp 默认会把每帧只存「变化区域」（部分更新帧，ANMF 矩形小于画布），靠 alpha 混合叠回保留画布。浏览器播放原图没问题，但网易云给 `?param=60y60` 做服务端缩小时合成不了这些矩形，结果是**块状上下抽搐**。
+
+```
+默认编码         → 39/120 帧是横带矩形，模拟笨缩放器 95/120 帧出错（偏差 33.7/255）
+kmin=kmax=1 + RGB → 0/120 帧部分更新，模拟出错 0/120（偏差 0.0）
+```
+
+修法：转码时 `kmin=1, kmax=1` 强制每帧完整关键帧，输出不透明 RGB。
+
 ---
 
 ## 安装
 
 ### ClawHub（一行装，最省事）
-
-已发布到 ClawHub：
 
 ```bash
 openclaw skills install @yuan-dev39/netease-dynamic-avatar
@@ -59,7 +72,7 @@ git clone https://github.com/yuan-dev39/netease-dynamic-avatar.git "$env:USERPRO
 
 装好后重开一次会话（或刷新 DSH Web GUI），技能会自动出现在技能列表里，输入框旁的技能按钮里也能点选。触发词：
 
-> 网易云动态头像 / 网易云头像动图 / 网易云头像不动 / 更换网易云头像 / GIF 头像 / 动态头像失效
+> 网易云动态头像 / 网易云头像动图 / 网易云头像不动 / 更换网易云头像 / GIF 头像 / 动态头像失效 / **小头像抽搐**
 
 ### 其他 harness
 
@@ -73,7 +86,13 @@ git clone https://github.com/yuan-dev39/netease-dynamic-avatar.git "$env:USERPRO
 ```bash
 # 1. 动图转动画 WebP（需要 Pillow）
 python -m pip install --no-user --target ./pylibs pillow
-PYTHONPATH=./pylibs python scripts/make_animated_webp.py input.gif out.webp --size 240 --quality 75
+PYTHONPATH=./pylibs python scripts/make_animated_webp.py input.gif out.webp --size 240 --quality 72
+
+# 1b. 想改播放速度（不抽帧，只改帧时延；1.5 表示快 1.5 倍）
+PYTHONPATH=./pylibs python scripts/make_animated_webp.py input.gif out.webp --speed 1.5
+
+# 1c. 检查产出的结构（部分帧 / alpha / 时延）—— 决定小头像会不会抽搐
+python scripts/inspect_animated_webp.py out.webp
 
 # 2. 浏览器 Console 里跑 set_dynamic_avatar.js，或
 python scripts/upload_nos.py "<token>" "<objectKey>" out.webp image/webp
@@ -92,14 +111,26 @@ python scripts/upload_nos.py "<token>" "<objectKey>" out.webp image/webp
 ### 第 1 步：转成动画 WebP
 
 ```bash
-python scripts/make_animated_webp.py input.gif out.webp --size 240 --quality 75
+python scripts/make_animated_webp.py input.gif out.webp --size 240 --quality 72
 ```
 
-脚本会打印帧数、时长、体积，并校验输出确实是 `VP8X + ANIM + ANMF` 结构。要点：
+脚本会打印帧数、时长、体积，并校验输出结构。要点：
 
 - **宽高比必须 1:1**，否则客户端显示时会被裁圆。脚本默认做居中正方形裁切
-- 尺寸 180~240 px，帧数 10~27，质量 75，体积 ~100 KB 最稳
-- 必须真的多帧，静态 WebP 传上去当然不动
+- **不要抽帧**：保持源帧数（常见 60~120 帧），体积 1~1.5 MB 完全在 5 MB 限制内。
+  抽到 10~27 帧会让动作变成 4fps，看起来是「隔很久跳一格」
+- 尺寸 180~240 px，质量 70~75
+- **必须全关键帧 + 无 alpha**：脚本默认就是这么出的。手写 Pillow 代码时记得
+  `kmin=1, kmax=1`，并且用 RGB 而不是 RGBA，否则小圆形头像会块状抽搐
+- 体积 < 5 MB（服务端硬限制）
+
+脚本输出里的这一行决定了小头像稳不稳：
+
+```
+结构: 帧=120 画布=(240, 240) 全画布帧=120 部分帧=0 矩形种类=1 alpha=0 时延={33: 80, 34: 40}
+```
+
+`部分帧=0` 且 `alpha=0` 才算干净。
 
 ### 第 2 步：上传 + 设头像
 
@@ -107,7 +138,9 @@ python scripts/make_animated_webp.py input.gif out.webp --size 240 --quality 75
 
 打开 https://music.163.com 任意页面 → F12 → Console → 粘贴 [`scripts/set_dynamic_avatar.js`](scripts/set_dynamic_avatar.js) 全文 → 回车 → 选图。
 
-脚本自动完成：取凭证 → 直传 NOS（跳过 op）→ 设头像 → **回读字节验证帧数**。
+脚本自动完成：取凭证 → 直传 NOS（跳过 op）→ 设头像 → **回读字节，逐尺寸验证帧数 / 画布 / alpha / 部分帧 / 时延**。
+
+> `window.WM` 是 watchman 异步注入的，脚本会轮询等最多 6 秒再取 `checkToken`。
 
 **模式 B：浏览器取凭证 + 本地脚本上传（更稳，绕开浏览器本地网络权限）**
 
@@ -140,16 +173,25 @@ await (await fetch('/api/user/avatar/upload/v1', {
 
 ### 第 3 步：验证（别只看「上传成功」）
 
-`code:200 上传成功` **不代表动图保住了**。必须抓字节验魔数：
+`code:200 上传成功` **不代表动图保住了**，也不代表小头像不抽。必须抓字节验结构：
 
 ```js
 const url = 'https://p1.music.126.net/<hash>/<id>.jpg';
 const b = await (await fetch(url, {cache:'no-store'})).arrayBuffer();
 const u = new Uint8Array(b);
 console.log(String.fromCharCode(u[0],u[1],u[2],u[3]));  // 期望 RIFF
+// 数 ANMF 块 = 帧数；并检查每帧矩形是否等于画布、VP8X alpha 位是否为 0
 ```
 
-再数 `ANMF` 块 = 帧数，三个尺寸都验：`?param=180y180`、`?param=140y140`、`?param=60y60`。
+三个尺寸都验：`?param=180y180`、`?param=140y140`、`?param=60y60`。
+实测服务端会完整保留结构：
+
+```
+原图          帧=120 画布=240,240 alpha=0 部分帧=0 体积=1428300B
+param=180y180 帧=120 画布=180,180 alpha=0 部分帧=0 体积=878040B
+param=140y140 帧=120 画布=140,140 alpha=0 部分帧=0 体积=616846B
+param=60y60   帧=120 画布=60,60   alpha=0 部分帧=0 体积=176310B
+```
 
 ---
 
@@ -165,8 +207,11 @@ console.log(String.fromCharCode(u[0],u[1],u[2],u[3]));  // 期望 RIFF
 | 设头像 | `POST /api/user/avatar/upload/v1`，`imgid=<docId>&checkToken=<token>` |
 | 风控 key | `bd5d2f973ef74cd2a61325a412ae54d9`（`WM.getToken`） |
 | **要跳过的接口** | `GET /upload/img/op?id=&op=<x>y<y>y<w>y<h>` |
+| **必须满足的编码** | `kmin=1, kmax=1` 全关键帧、RGB 无 alpha、帧数=源帧数 |
+| 体积 | 240px × 120 帧 × q72 ≈ 1.0~1.5 MB（限制 5 MB） |
 
-完整协议、逆向代码位置、实测数据见 [`references/protocol.md`](references/protocol.md)。
+完整协议、逆向代码位置、实测数据见 [`references/protocol.md`](references/protocol.md)；
+部分更新帧的完整分析见 [`references/partial-frames.md`](references/partial-frames.md)。
 
 ---
 
@@ -175,12 +220,15 @@ console.log(String.fromCharCode(u[0],u[1],u[2],u[3]));  // 期望 RIFF
 | 现象 | 原因 / 处理 |
 |---|---|
 | 头像变了但还是静态 | 走了 UI 的「更换头像」，被 `op` 重编码。必须跳过 `op`，用原始 docId |
-| `WM.getToken` 返回空 | 风控 key 轮换。grep `pt_profile_update.js` 里的 `WM.getToken("` 取新 key |
+| **点开大图正常、小圆形头像块状上下抽搐** | **文件里是部分更新帧（ANMF 矩形 < 画布），服务端缩小时合成失败。重跑转码脚本（默认全关键帧），确保 `部分帧=0`、`alpha=0`** |
+| 整体动作一格一格跳 | 帧数抽太少（≤24 帧 → 4fps）。不要抽帧，保持 60~120 帧 |
+| `WM.getToken` 返回空 | ①`window.WM` 还没注入，等几秒再取；②风控 key 轮换，grep `core_*.js` 里的 `WM.getToken("` 取新 key |
 | 浏览器 fetch 本地/跨域失败 | Chrome 的 Local Network Access 权限；改用模式 B 本地脚本上传 |
 | NOS 返回 4xx | `x-nos-token` 过期（约 1 小时），重新 alloc |
-| 文件过大 | 降到 180×180、帧数 10~15、质量 70，能小 60% |
+| 文件过大 | 降 `--quality` 到 60、或 `--size` 到 180；**不要靠抽帧减体积** |
 | 客户端看不到动效 | 头像有本地缓存，重开客户端；PC / 手机都需重进 |
 | CDN 返回 `image/jpg` 但内容是 WebP | 正常。CDN 按 URL 后缀给 content-type，验证一律看魔数 |
+| Windows 上 git/curl 全挂（`SEC_E_NO_CREDENTIALS`） | schannel 在受限会话里拿不到凭证，不是网络问题。用 python urllib 或 `gh api` |
 
 ---
 
@@ -190,15 +238,18 @@ console.log(String.fromCharCode(u[0],u[1],u[2],u[3]));  // 期望 RIFF
 netease-dynamic-avatar/
 ├── SKILL.md                        # 技能主文件（harness 读取）
 ├── README.md
+├── CHANGELOG.md
 ├── install.sh / install.ps1        # 一键安装
 ├── LICENSE
 ├── .github/workflows/
 │   └── clawhub-publish.yml         # 打 tag 自动发 ClawHub
 ├── references/
-│   └── protocol.md                 # 完整抓包 / 接口字段 / 逆向记录
+│   ├── protocol.md                 # 完整抓包 / 接口字段 / 逆向记录
+│   └── partial-frames.md           # 部分更新帧 → 小头像抽搐的完整分析
 └── scripts/
-    ├── make_animated_webp.py       # GIF → 动画 WebP + 结构校验
-    ├── set_dynamic_avatar.js       # 浏览器一键脚本（模式 A）
+    ├── make_animated_webp.py       # GIF → 动画 WebP（全关键帧）+ 结构校验 + 倍速
+    ├── inspect_animated_webp.py    # 结构检查器：部分帧 / alpha / 时延
+    ├── set_dynamic_avatar.js       # 浏览器一键脚本（模式 A，含结构回读）
     └── upload_nos.py               # 本地 NOS 直传（模式 B）
 ```
 
